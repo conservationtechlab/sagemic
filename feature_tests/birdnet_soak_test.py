@@ -38,7 +38,8 @@ import time
 import wave
 from datetime import datetime
 
-from birdnetlib import Recording
+import numpy as np
+from birdnetlib import RecordingBuffer
 from birdnetlib.analyzer import Analyzer
 
 CSV_HEADER = [
@@ -48,6 +49,7 @@ CSV_HEADER = [
 ]
 RTF_WARN = 0.7
 BACKLOG_WARN = 1
+BIRDNET_RATE = 48000  # birdnetlib does not resample buffers
 
 
 def read_file(path):
@@ -137,17 +139,38 @@ def load_avg_1min():
     return float(fields[0]) if fields else None
 
 
-def audio_seconds(path):
-    """Measure the length of a WAV file.
+def read_wav(path):
+    """Load a WAV file as mono float32 samples, without librosa.
+
+    Reading with the standard wave module avoids librosa's file loader,
+    which needs Python's lzma module (missing from some Python builds).
 
     Args:
-        path (str): Path of the WAV file.
+        path (str): Path of a 16-bit or 32-bit PCM WAV file.
 
     Returns:
-        float: Duration in seconds.
+        tuple(numpy.ndarray, int): Samples scaled to -1.0..1.0 (first
+        channel only) and the sample rate in Hz.
+
+    Raises:
+        ValueError: If the sample width is not 16 or 32 bits.
     """
     with wave.open(path, "rb") as wav:
-        return wav.getnframes() / float(wav.getframerate())
+        rate = wav.getframerate()
+        channels = wav.getnchannels()
+        width = wav.getsampwidth()
+        raw = wav.readframes(wav.getnframes())
+    if width == 2:
+        samples = np.frombuffer(raw, dtype="<i2").astype(np.float32)
+        samples /= 32768.0
+    elif width == 4:
+        samples = np.frombuffer(raw, dtype="<i4").astype(np.float32)
+        samples /= 2147483648.0
+    else:
+        raise ValueError(f"Unsupported WAV sample width: {width} bytes")
+    if channels > 1:
+        samples = samples[::channels]
+    return samples, rate
 
 
 def parse_args():
@@ -284,11 +307,19 @@ def process_chunk(analyzer, args, path, backlog):
 
     Returns:
         dict: One row of results, keyed by the names in CSV_HEADER.
+
+    Raises:
+        ValueError: If the chunk is not at BirdNET's sample rate.
     """
-    audio_s = audio_seconds(path)
+    samples, rate = read_wav(path)
+    if rate != BIRDNET_RATE:
+        raise ValueError(f"{path} is {rate} Hz; BirdNET needs "
+                         f"{BIRDNET_RATE} Hz (use --rate {BIRDNET_RATE})")
+    audio_s = len(samples) / rate
     start = time.monotonic()
-    recording = Recording(analyzer, path, lat=args.lat, lon=args.lon,
-                          date=datetime.now(), min_conf=args.min_conf)
+    recording = RecordingBuffer(analyzer, samples, rate, lat=args.lat,
+                                lon=args.lon, date=datetime.now(),
+                                min_conf=args.min_conf)
     recording.analyze()
     analysis_s = time.monotonic() - start
 
